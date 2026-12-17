@@ -12,18 +12,20 @@ Every path is judged in the sandbox, on what is actually opened:
   holds it, checks it, and renames a new file over the target, so a link
   swapped in after the SDK's check cannot carry the bytes elsewhere.
 - A snapshot is a tar of the workspace that stores links as links; its
-  restore is checked member by member before upload, and extracted beneath
-  the root by GNU tar.
+  restore is checked member by member before upload, and refused in the
+  sandbox when a link already in the workspace is where the archive has a
+  directory, whatever tar the sandbox has.
 """
 
 from __future__ import annotations
 
 import hashlib
 import io
+import math
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
 
 from agents.sandbox.errors import (
     InvalidManifestPathError,
@@ -47,6 +49,7 @@ from openai_agents_prized._core import (
 from openai_agents_prized._options import PRIZED_HOME
 from openai_agents_prized._scripts import (
     EXIT_ESCAPE,
+    EXIT_LINK_IN_WORKSPACE,
     EXIT_MOVED,
     EXIT_NOT_FILE,
     EXIT_NOT_FOUND,
@@ -76,6 +79,50 @@ def _escape(path: Path, result: ExecResult) -> InvalidManifestPathError:
         reason="absolute" if rel.startswith("/") else "escape_root",
         context={"resolved_path": result.stderr.decode("utf-8", "replace").strip()},
     )
+
+
+_TAR_ENCODING, _TAR_ERRORS = "utf-8", "surrogateescape"
+"""How a restore's member names are read and written: any bytes round-trip."""
+
+MAX_RESTORE_MEMBER_BYTES = 8**11 - 1
+"""The largest file a restore takes: the most a ustar header's size field holds.
+
+Above it `tarfile` writes the size as a pax `size` record and 0 in the header;
+BusyBox tar ignores that record and would read the file's bytes as headers."""
+
+
+def _checked_member(
+    tar: tarfile.TarFile, member: tarfile.TarInfo, name: str
+) -> tuple[tarfile.TarInfo, IO[bytes] | None]:
+    """A fresh header for a checked member, with only the fields tar restores.
+
+    Nothing of the original header is carried over (its pax records least of
+    all: `tarfile` writes a record it is given over the name it is given).
+
+    Raises:
+        UnsafeTarMemberError: A name or link target holds a NUL, which a pax
+            record can carry and tar cuts the name at; or a file is larger
+            than `MAX_RESTORE_MEMBER_BYTES`.
+    """
+    if "\0" in member.name or "\0" in member.linkname:
+        raise UnsafeTarMemberError(member=member.name, reason="NUL in name")
+    if member.isreg() and member.size > MAX_RESTORE_MEMBER_BYTES:
+        raise UnsafeTarMemberError(member=member.name, reason="file of 8 GiB or more")
+    # A pax `mtime` is read as a float: `inf` or `nan` cannot be written back.
+    if not math.isfinite(member.mtime):
+        raise UnsafeTarMemberError(member=member.name, reason="modification time not a number")
+    info = tarfile.TarInfo(name)
+    info.type = member.type if member.isdir() or member.issym() else tarfile.REGTYPE
+    info.mode = member.mode
+    info.mtime = member.mtime
+    info.uid, info.gid = member.uid, member.gid
+    info.uname, info.gname = member.uname, member.gname
+    if member.issym():
+        info.linkname = member.linkname
+    if not member.isreg():
+        return info, None
+    info.size = member.size
+    return info, tar.extractfile(member)
 
 
 def _read_full(stream: io.IOBase, size: int) -> bytes:
@@ -221,13 +268,13 @@ class PrizedFilesMixin(PrizedSessionBase):
             lambda: self._client.upload(self._toolbox, path, content, wake=False), wake=True
         )
 
-    async def _upload_parts(self, stage: str, stream: io.IOBase) -> None:
-        """Upload `stream` as `stage/part-NNNN` files of at most one transfer each."""
+    async def _upload_parts(self, stage: str, stream: io.IOBase, *, name: str = "part") -> None:
+        """Upload `stream` as `stage/<name>-NNNN` files of at most one transfer each."""
         index = 0
         while True:
             chunk = _read_full(stream, TRANSFER_PART_BYTES)
             if chunk or index == 0:
-                await self._upload(f"{stage}/part-{index:04d}", chunk)
+                await self._upload(f"{stage}/{name}-{index:04d}", chunk)
                 index += 1
             if len(chunk) < TRANSFER_PART_BYTES:
                 return
@@ -375,8 +422,13 @@ class PrizedFilesMixin(PrizedSessionBase):
 
         Links are restored as links, wherever they point (a virtualenv's
         `python` points at the system's), as the SDK's tar policy allows: no
-        member may sit under a link of the archive, so nothing is written
-        through one.
+        member may sit under a link of the archive, and the restore is refused
+        when a link already in the workspace is where the archive has a
+        directory, so nothing is written through one.
+
+        The archive is written anew before upload, as checked: that takes about
+        twice its size in this machine's temporary directory, and a compressed
+        archive is uploaded uncompressed.
 
         Args:
             data: The tar archive.
@@ -389,15 +441,47 @@ class PrizedFilesMixin(PrizedSessionBase):
             except TypeError as exc:
                 raise WorkspaceWriteTypeError(path=root, actual_type=str(exc)) from exc
             spool.seek(0)
-            archive = cast("io.IOBase", spool)
-            self._check_archive(archive, root=root)
-            archive.seek(0)
-            await self._extract(archive, root=root)
+            with tempfile.SpooledTemporaryFile(max_size=TRANSFER_PART_BYTES) as checked:
+                dirs = self._check_archive(cast("io.IOBase", spool), checked, root=root)
+                checked.seek(0)
+                await self._extract(cast("io.IOBase", checked), dirs, root=root)
 
-    def _check_archive(self, archive: io.IOBase, *, root: Path) -> None:
+    def _check_archive(self, archive: io.IOBase, out: IO[bytes], *, root: Path) -> bytes:
+        """Check the archive against the SDK's tar policy, and write it to `out` as checked.
+
+        tar gets the members exactly as `tarfile` read and checked them, written
+        anew (pax format, one header per member, no trailing `/` on a file's
+        name): where tar would read the original differently (stacked long-name
+        or pax headers, which `tarfile` resolves to the first and tar to the
+        last), what was checked is what is extracted.
+
+        Returns:
+            Every directory a member goes into, and every directory member, as
+            workspace-relative names, each ending in a NUL: the restore refuses
+            when one of them is a link in the workspace.
+        """
         try:
-            with tarfile.open(fileobj=archive, mode="r:*") as tar:
+            with tarfile.open(
+                fileobj=archive, mode="r:*", encoding=_TAR_ENCODING, errors=_TAR_ERRORS
+            ) as tar:
                 validate_tarfile(tar, allow_external_symlink_targets=True)
+                dirs: set[tuple[str, ...]] = set()
+                with tarfile.open(
+                    fileobj=out,
+                    mode="w",
+                    format=tarfile.PAX_FORMAT,
+                    encoding=_TAR_ENCODING,
+                    errors=_TAR_ERRORS,
+                ) as clean:
+                    for member in tar:
+                        parts = PurePosixPath(member.name).parts
+                        end = len(parts) if member.isdir() else len(parts) - 1
+                        dirs.update(parts[:i] for i in range(1, end + 1))
+                        clean.addfile(*_checked_member(tar, member, "/".join(parts) or "."))
+            # The names as tar writes them on disk: the bytes `tarfile` decoded.
+            return b"".join(
+                "/".join(d).encode(_TAR_ENCODING, _TAR_ERRORS) + b"\0" for d in sorted(dirs)
+            )
         except UnsafeTarMemberError as exc:
             raise WorkspaceArchiveWriteError(
                 path=root,
@@ -409,7 +493,8 @@ class PrizedFilesMixin(PrizedSessionBase):
                 },
                 cause=exc,
             ) from exc
-        except (tarfile.TarError, OSError) as exc:
+        # ValueError, OverflowError: a value `tarfile` read but cannot write back.
+        except (tarfile.TarError, OSError, ValueError, OverflowError) as exc:
             raise WorkspaceArchiveWriteError(
                 path=root,
                 context={
@@ -420,10 +505,11 @@ class PrizedFilesMixin(PrizedSessionBase):
                 cause=exc,
             ) from exc
 
-    async def _extract(self, archive: io.IOBase, *, root: Path) -> None:
+    async def _extract(self, archive: io.IOBase, dirs: bytes, *, root: Path) -> None:
         stage = self._stage_path("hydrate")
         try:
             try:
+                await self._upload_parts(stage, io.BytesIO(dirs), name="dirs")
                 await self._upload_parts(stage, archive)
             except PrizedAPIError as exc:
                 raise WorkspaceArchiveWriteError(
@@ -443,12 +529,15 @@ class PrizedFilesMixin(PrizedSessionBase):
                     path=root, context={"backend": "prized"}, cause=exc
                 ) from exc
             if not result.ok():
-                moved = result.exit_code == EXIT_ROOT_MOVED
+                reason = {
+                    EXIT_ROOT_MOVED: "workspace_root_is_a_link",
+                    EXIT_LINK_IN_WORKSPACE: "link_in_workspace",
+                }.get(result.exit_code, "tar_extract_failed")
                 raise WorkspaceArchiveWriteError(
                     path=root,
                     context={
                         "backend": "prized",
-                        "reason": "workspace_root_is_a_link" if moved else "tar_extract_failed",
+                        "reason": reason,
                         "exit_code": result.exit_code,
                         "stderr": result.stderr.decode("utf-8", "replace"),
                     },
